@@ -1,63 +1,125 @@
 # npxs
 
-Check public npm packages and their dependencies before installing them. By default, `npxs` blocks critical vulnerabilities, known malware, suspected misspellings of popular packages and suspicious install scripts.
+**Beta** · Scan public npm packages and their dependencies before installing or running them. By default, `npxs` blocks critical advisories, known malware, suspected typos and suspicious install hooks. Existing dependencies can also block a new install.
 
-## Quick start
+## Install from GitHub
 
-Use Node.js 22+, npm 11.16+ and a Unix-like shell. In this checkout, install the pinned archive reader and link the CLI.
+Use Node.js 22+, npm 11.16+ and a Unix-like shell. This setup uses the GitHub checkout and public npm dependencies. You don’t need an npm account or a published copy of `npxs`.
 
 ```sh
+git clone https://github.com/akshaykg42/npxs.git
+cd npxs
 npm ci --ignore-scripts
 npm link --ignore-scripts
+npxs --version
 ```
 
-In a project containing `package.json`, choose a command.
+Keep the checkout while linked. To skip the global link, run `node /path/to/npxs/npxs.mjs scan` from your project. Only commands run through `npxs` get these checks.
+
+## Try it in a temporary project
 
 ```sh
-npxs scan                              # check the project without installing
-npxs scan --severity high              # fail on high or critical advisories
-npxs scan --no-cache                   # download and inspect every archive again
-npxs install                           # check and install the project
-npxs install express                   # add a package
-npxs install --severity high express   # block high and critical advisories
-npxs install lodahs                    # stop and suggest checking the spelling of lodash
+cd "$(mktemp -d)"
+printf '%s\n' '{"name":"npxs-demo","private":true}' > package.json
+npxs install is-number@7.0.0
+npxs scan
 ```
 
-You can also run `node /path/to/npxs/npxs.mjs install` without linking. Only commands run through `npxs` get these checks.
+A passing scan ends with `Scan passed. Project files unchanged.` Try these commands in the same directory to see three reasons an install can stop. The output is abbreviated and advisory ranges can change.
 
-## Read-only scans
+```text
+$ npxs install lodash@4.17.11
+BLOCK [npm] lodash@… (direct) critical …
 
-Run `npxs scan` in a project with `package.json`. With an existing lockfile, the scanner compares dependency declarations and runs `npm ci --dry-run` on a temporary copy. It checks the exact locked versions. A stale lockfile stops the scan with exit code 2. Without a lockfile, it resolves a temporary tree, which can change on a later run. Neither path installs dependencies or edits the project's files. The scanner checks registry packages, so local edits inside `node_modules` are outside its scope.
+$ npxs install mkdirp@0.5.1
+BLOCK [npm] minimist@… (transitive) critical …
 
-## Scan cache
+$ npxs install lodahs
+BLOCK [name] lodahs (direct) typo Name resembles "lodash". Verify the package spelling.
+```
 
-Both commands can reuse successful archive inspections for up to seven days. The key covers the package identities, registry URLs, integrity hashes, bundled paths, inspection rules and scanner package metadata. A new lockfile version of a dependency or a change to the inspection rules forces another check. npm audit, OSV and name checks stay live on every run that reaches them.
+The second example catches a dependency pulled in by `mkdirp`. A blocked install leaves `package.json`, the lockfile and `node_modules` untouched.
 
-The cache stores up to 10,000 hashed keys and timestamps in `$XDG_CACHE_HOME/npxs/archives-v1.json` or `~/.cache/npxs/archives-v1.json`. Use a trusted, private cache directory. If it is unavailable or unreadable, scanning continues without reuse. Pass `--no-cache` to skip both reads and writes. npm maintains its own separate cache.
+## Everyday commands
 
-## Policy
+Run these in the directory containing your project’s `package.json`.
 
-`--severity` sets the minimum advisory level for this run. Options from least to most severe are `info`, `low`, `moderate`, `high` and `critical` (default). Lower levels print warnings. Unscored OSV advisories, known malware, suspected typos and suspicious install hooks block at every setting.
+```sh
+npxs scan --severity high                  # block high and critical advisories
+npxs scan --json --no-cache                # fresh archive checks, JSON on stdout
+npxs scan --manager pnpm                   # choose a lockfile explicitly
+npxs install                               # check and install the project
+npxs install express                       # add a runtime dependency
+npxs install -D -E prettier@3.5.3           # save an exact development dependency
+npxs install --reputation block --min-age-days 14
+```
 
-| Exit | Meaning | Project impact |
+Use `-D` (`--save-dev`) and `-E` (`--save-exact`) to control how packages are saved. npm also accepts `-P` (`--save-prod`) for production dependencies. Run `npxs --help` for available flags.
+
+| Manager | Read-only scan | Install with lifecycle scripts disabled |
 | --- | --- | --- |
-| 0 | Checks passed | Scan leaves the project unchanged. Install updates the lockfile and replaces `node_modules` |
-| 1 | A security check blocked installation | No project files changed |
-| 2 | Invalid input, incomplete check or installation failure | Check failures leave the project untouched. A failed `npm ci` can leave changes. |
+| npm | `package-lock.json` v2/v3, or a temporary resolution if missing | npm 11.16+ |
+| pnpm | `pnpm-lock.yaml` v9 | pnpm 10+ |
+| Bun | Text `bun.lock` v0/v1 | Bun 1.2+ |
+| Yarn | Classic v1 or modern Yarn `yarn.lock` | Scan only |
 
-## What runs
+`--manager auto` uses the lockfile, then the manifest’s `packageManager` field, then npm. If several lockfiles exist, choose one explicitly. Only npm can scan without a lockfile. A temporary resolution may differ on a later run. npm checks locked declarations and runs `npm ci --dry-run` on a temporary copy. Scans inspect published archives, so they won’t detect local changes in `node_modules`.
 
-Checks stop at the first blocking stage. An existing dependency can block adding an unrelated package.
+Use a single project with public packages from `registry.npmjs.org`. Workspace roots, project `.npmrc`, shrinkwrap, private packages, Git and local sources are unsupported. Convert binary `bun.lockb` to text first. pnpm and Bun installs also reject overrides, patches and certain project or ancestor configuration files. Modern Yarn scans verify npm tarballs using registry metadata because Yarn checksums describe ZIPs.
 
-1. **Names and versions.** Check requested names, then validate the existing lockfile for scans or resolve a temporary copy using `npm install --package-lock-only --ignore-scripts`. Check resolved names too, including nested, aliased and bundled packages. A [local list](lib/typos.mjs) of popular names catches nearby spellings, swapped letters and some lookalike characters.
-2. **npm audit.** Check the proposed tree, including development, peer and optional dependencies. Reject npm offline mode and incomplete or inconsistent reports.
-3. **Install scripts.** For each uncached archive, download the public package, verify its lockfile integrity and confirm the package name and version. Read files in memory without extracting or executing them. Inspect `preinstall`, `install` and `postinstall`, following simple npm script aliases, local files and imports. Flag combinations such as downloading and executing code, decoding and evaluating data, or accessing credentials alongside network activity.
-4. **[OSV](https://osv.dev/).** Query exact npm package versions in batches and check active advisories. OpenSSF `MAL-` records and aliases block, as do explicit malware titles from npm or OSV. Use the highest applicable severity label, numeric score or CVSS 3.x base score. An unsupported vector alone counts as unscored.
-5. **Completion.** Recheck the project files for concurrent edits. A scan ends here. For an install, write the approved files and run `npm ci --ignore-scripts` in the selected directory. This replaces `node_modules`. Packages that depend on build scripts may need separate review.
+### Installation and rollback
+
+After checks pass, `npxs install` backs up the manifest, lockfile and existing `node_modules` in `.npxs-transaction/`. It runs `npm ci` or a frozen pnpm/Bun install. Packages requiring build scripts may need separate review.
+
+A failed installation triggers restoration of the original files. Avoid concurrent edits and allow space for both dependency trees. If interrupted or recovery fails, inspect `.npxs-transaction/` before retrying. Its `original-*` entries may hold the only copies of your files.
+
+### Run a trusted CLI
+
+```sh
+npxs exec prettier@3.5.3 -- --version
+```
+
+`exec` scans one npm package and its dependencies, asks for confirmation, installs in a temporary directory and runs a Node.js executable in **your current directory**. Select a specific executable with `--bin NAME` and pass arguments after `--`. Use `--yes` only when you already trust the program. Noninteractive runs require it.
+
+**The program runs with your permissions.** A reduced environment and temporary home still allow file and network access. Use an isolated machine for untrusted code. `exec` uses npm, supports human-readable output only and returns the program’s exit code once it runs.
+
+## Policy and output
+
+Set project defaults in `.npxsrc`, a JSON file in the current directory. Command-line flags override these settings.
+
+```json
+{
+  "severity": "high",
+  "reputation": "warn",
+  "minAgeDays": 7,
+  "cache": true,
+  "color": "auto"
+}
+```
+
+- **Severity** sets the minimum blocking advisory level. Choose `info`, `low`, `moderate`, `high` or `critical` (default). Lower levels warn. Unscored OSV advisories, malware, suspected typos and suspicious hooks always block.
+- **Reputation** defaults to `warn`. Choose `block` to reject flagged releases or `off` to skip registry history. Signals include releases younger than seven days by default, previously unseen publishers, complete maintainer turnover, new install hooks and dependency growth of at least five packages and 50%. `--min-age-days 0` disables the age rule. Missing history stays informational even in block mode.
+- **Output** supports `--color auto|always|never`. For `scan` and `install`, `--json` prints one object with `status`, `exitCode`, `command` and `findings`. Each blocking finding includes a suggested `nextStep`.
+
+| Exit | Status | Meaning |
+| --- | --- | --- |
+| 0 | `passed` | Scan or installation completed |
+| 1 | `blocked` | A policy check stopped the command |
+| 2 | `error` | Invalid input, incomplete required check or operational failure |
+
+## What gets checked
+
+Checks stop at the first blocking stage. The scanner compares package names against a [local list](lib/typos.mjs), queries npm audit or npm’s bulk advisory API, verifies archive integrity and identity, inspects install hooks, checks exact versions with [OSV](https://osv.dev/) and reviews registry history.
+
+`npxs` reads `preinstall`, `install` and `postinstall` without executing them. It follows simple script aliases and local imports. Suspicious combinations include downloading and executing code or accessing credentials alongside network activity. Heuristics can miss threats and flag legitimate releases. See the [security policy](SECURITY.md).
+
+- **npm and OSV receive dependency names and versions.** Both services must be reachable for a full scan. For HTTP proxies, try `NODE_USE_ENV_PROXY=1` on supported Node versions.
+- **The archive cache lasts up to seven days.** Changes to integrity hashes, package identities or inspection rules invalidate prior checks. `--no-cache` bypasses reads and writes. Advisory checks stay live. Use a trusted cache directory at `$XDG_CACHE_HOME/npxs` or `~/.cache/npxs`. Package managers maintain separate caches.
+- **Archive limits** are 50,000 files, 64 MiB compressed and 256 MiB expanded. Manifests and inspected source files are limited to 1 MiB each. Each hook can reach 64 sources and 8 MiB of local files.
 
 ## GitHub Actions
 
-Save the following as `.github/workflows/npxs.yml` in a repository with a committed lockfile. The example fails on high or critical advisories. Omit `severity` for the default critical threshold. Set `working-directory` to the project folder relative to the checkout when needed.
+Save this as `.github/workflows/npxs.yml`. The pinned Action requires a committed npm `package-lock.json`. Set `working-directory` relative to the checkout. This example blocks high and critical advisories. Omit `severity` for the critical default.
 
 ```yaml
 name: Check npm dependencies
@@ -77,21 +139,22 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: akshaykg42/npxs@1cbd0de938981de566f623b5d978b8c20340420e
+      - uses: akshaykg42/npxs@3d7ae46d9106512fdc3133df2d423bf9a100aa9c
         with:
           severity: high
           working-directory: .
 ```
 
-The action sets up Node 24 on a Linux runner and installs the scanner's own dependencies in a temporary directory. It runs `scan --no-cache` against the checked-out project and fails the job on either a blocking finding or an incomplete check. It requires no secrets. To enforce the result before merging, make this check required in the repository's branch rules.
+The Action sets up Node 24 on Linux and installs the scanner’s dependencies in a temporary directory. It runs `scan --no-cache` and fails the job on a blocking finding or incomplete check. No secrets are required. Make the check required in branch rules to enforce it before merging.
 
-## Boundaries
+## Maintainers
 
-- Use a trusted project, npm configuration and registry. This tool supports public packages on `registry.npmjs.org`, single-project installs and npm lockfiles v2/v3. Workspace roots, project `.npmrc` files, shrinkwrap, Git or local sources, private packages and extra npm install flags are unsupported.
-- npm receives dependency information and may populate its cache. OSV receives package names and versions after the public archives have been verified. Both services must be reachable for a full scan. If your network uses an HTTP proxy, enable Node's environment proxy support where available with `NODE_USE_ENV_PROXY=1`.
-- Archive inspection adds network and memory costs. Limits per archive are 64 MiB compressed, 256 MiB expanded and 50,000 files. Manifests and reached source files have a 1 MiB limit each. Each hook can reach 64 sources and 8 MiB of local files. Exceeding a limit stops the scan.
-- Advisories can lag behind new threats. Name and script checks are heuristics and can flag legitimate packages or miss unfamiliar names, dynamic paths or hidden behavior. Application code can still execute when imported. Avoid concurrent project edits during installation.
+Run `npm test` locally or dispatch the [npm CLI release workflow](.github/workflows/npm-release.yml) manually to test and preview the package without publishing.
 
-## Tests
+Before publishing, verify ownership of the npm package and configure its GitHub Actions trusted publisher for `akshaykg42/npxs`, workflow `npm-release.yml`, with no environment. Public npm provenance requires a public repository with matching package metadata. The workflow uses OIDC and needs no npm token.
 
-Run `npm test`. The suite uses offline npm and OSV fixtures, in-memory archives and a real npm install of an empty project under a workspace root.
+Publish a GitHub Release whose tag matches the version in `package.json`. A tag like `v0.1.0-beta.1` publishes to npm’s `beta` tag. A stable `vX.Y.Z` publishes to `latest`. Drafts, tag pushes alone and `action-v…` releases skip npm publishing.
+
+## License
+
+[MIT](LICENSE)
