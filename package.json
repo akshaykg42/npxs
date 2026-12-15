@@ -1,8 +1,7 @@
 {
   "name": "npxs",
-  "version": "0.1.0",
-  "private": true,
-  "description": "Check npm packages for advisories, malware, typos and suspicious install scripts",
+  "version": "0.1.0-beta.1",
+  "description": "Scan npm, pnpm, Yarn and Bun dependencies for advisories, malware and suspicious install scripts.",
   "bin": {
     "npxs": "./npxs.mjs"
   },
@@ -14,6 +13,36 @@
     "test": "node --test"
   },
   "dependencies": {
-    "tar": "8.1.9"
+    "@yarnpkg/lockfile": "1.1.0",
+    "jsonc-parser": "3.3.1",
+    "semver": "7.8.6",
+    "tar": "8.1.9",
+    "yaml": "2.9.1"
+  },
+  "license": "MIT",
+  "author": "Akshay Gupta (https://github.com/akshaykg42)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/akshaykg42/npxs.git"
+  },
+  "homepage": "https://github.com/akshaykg42/npxs#readme",
+  "bugs": {
+    "url": "https://github.com/akshaykg42/npxs/issues"
+  },
+  "keywords": [
+    "npm",
+    "supply-chain",
+    "security",
+    "dependencies",
+    "audit",
+    "osv"
+  ],
+  "files": [
+    "npxs.mjs",
+    "lib/*.mjs",
+    "SECURITY.md"
+  ],
+  "publishConfig": {
+    "access": "public"
   }
 }

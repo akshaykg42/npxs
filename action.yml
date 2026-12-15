@@ -40,4 +40,4 @@ runs:
         export NPM_CONFIG_CACHE="$tool/npm-cache"
         npm ci --ignore-scripts --no-audit --no-fund
         cd "$project"
-        node "$tool/npxs.mjs" scan --no-cache --severity="$NPXS_SEVERITY"
+        node "$tool/npxs.mjs" scan --manager=npm --no-cache --severity="$NPXS_SEVERITY"

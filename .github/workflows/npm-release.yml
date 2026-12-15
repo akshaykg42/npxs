@@ -1,0 +1,75 @@
+name: npm CLI release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test and preview the npm package
+    # Action releases use action-v… and are independent of CLI releases.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'release' && github.event.release.draft == false &&
+      startsWith(github.event.release.tag_name, 'v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      dist-tag: ${{ steps.version.outputs.dist-tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Check the CLI release tag
+        id: version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ || "$RELEASE_TAG" != "v$version" ]]; then
+            echo 'Expected vX.Y.Z or vX.Y.Z-beta.N matching package.json' >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" == *-beta.* ]]; then
+            echo 'dist-tag=beta' >> "$GITHUB_OUTPUT"
+          else
+            echo 'dist-tag=latest' >> "$GITHUB_OUTPUT"
+          fi
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - run: npm pack --dry-run --ignore-scripts
+
+  publish:
+    name: Publish the CLI with npm provenance
+    needs: verify
+    if: >-
+      github.event_name == 'release' && github.event.release.draft == false &&
+      (needs.verify.outputs.dist-tag == 'beta' || needs.verify.outputs.dist-tag == 'latest')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Publish through the npm trusted publisher
+        env:
+          DIST_TAG: ${{ needs.verify.outputs.dist-tag }}
+        run: |
+          printf '%s\n' '11.19.1' "$(npm --version)" | sort --version-sort --check
+          npm publish --ignore-scripts --access public --provenance --tag "$DIST_TAG" --registry=https://registry.npmjs.org/

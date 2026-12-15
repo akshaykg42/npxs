@@ -1,1 +1,3 @@
 node_modules/
+/.npxs-transaction/
+/npxs-*.tgz

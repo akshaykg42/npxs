@@ -1,147 +1,115 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { isDeepStrictEqual, parseArgs } from 'node:util'
-import { openCache } from './lib/cache.mjs'
-import { lockedPackages, scanArchives } from './lib/packages.mjs'
-import { levels, npmFindings, report } from './lib/policy.mjs'
-import { scanOsv } from './lib/osv.mjs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
+import { blocked } from './lib/check.mjs'
+import { executeBin } from './lib/execute.mjs'
+import { detectManager, installManager, resolveManager } from './lib/managers.mjs'
+import { installNpm, resolveNpm } from './lib/npm.mjs'
+import { parseOptions, usage } from './lib/options.mjs'
+import { createOutput } from './lib/output.mjs'
+import { transactionalInstall } from './lib/transaction.mjs'
 import { scanTypos } from './lib/typos.mjs'
 
-const usage = `Usage: npxs scan [--severity LEVEL] [--no-cache]
-       npxs install [--severity LEVEL] [--no-cache] [package[@version] ...]
-Scan checks the project without installing. --no-cache skips saved archive checks.
-Levels: ${levels.join(', ')} (default critical)
-Known malware, suspected typos, suspicious install scripts and unscored OSV advisories always block.
-Public npm packages only. Sends package names and versions to npm and OSV.`
-const manifest = 'package.json'
-const lock = 'package-lock.json'
-const flags = [
-  '--global=false', '--workspaces=false', '--ignore-scripts', '--no-fund', '--include=dev', '--include=optional',
-  '--include=peer', '--allow-git=none', '--allow-file=none',
-  '--allow-directory=none', '--allow-remote=none'
-]
+const read = path => readFileSync(path, 'utf8')
+const readLock = path => existsSync(path) ? read(path) : null
 
-function npm(cwd, command, ...args) {
-  // Explicit prefix prevents npm from selecting an ancestor workspace's lockfile.
-  const result = spawnSync('npm', [command, '--prefix=' + resolve(cwd), ...args], {
-    cwd, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'inherit']
-  })
-  if (result.error) throw result.error
-  if (result.status !== 0 && !(command === 'audit' && result.status === 1)) {
-    throw new Error('npm ' + command + ' failed')
-  }
-  return result
+function requestedPackage(spec) {
+  const match = /^((?:@[\w.-]+\/)?[a-z0-9][\w.-]*)(?:@[\w.*^~<>=| +\-]+)?$/i.exec(spec)
+  if (!match) throw new Error('Expected registry package names with optional versions or tags')
+  return { name: match[1], direct: true }
 }
 
-function validateProject(project) {
+async function execute(stage, name, options, out, details) {
+  details.manager = 'npm'
+  const project = { name: 'npxs-temporary-exec', private: true }
+  writeFileSync(join(stage, 'package.json'), JSON.stringify(project))
+  const packages = resolveNpm({stage, project, locked: false, options})
+  if (await blocked(stage, packages, options, out, details)) return 1
+  const target = packages.find(pkg => pkg.name === name && pkg.direct)
+  if (!target) throw new Error('Requested package missing from the checked tree')
+  out.log('Running ' + name + '@' + target.version + ' grants code access to your files and network.')
+  if (!options.yes) {
+    if (!process.stdin.isTTY) throw new Error('Pass --yes to approve execution in a noninteractive terminal')
+    const prompt = createInterface({ input: process.stdin, output: process.stderr })
+    try {
+      if (!/^y(es)?$/i.test((await prompt.question('Run this program? [y/N] ')).trim())) {
+        throw new Error('Execution cancelled')
+      }
+    } finally {
+      prompt.close()
+    }
+  }
+  installNpm(stage)
+  return executeBin({stage, name, bin: options.bin, args: options.args})
+}
+
+async function projectCommand(stage, options, out, details) {
+  const cwd = process.cwd()
+  const scanning = options.command === 'scan'
+  const original = read('package.json')
+  const project = JSON.parse(original.replace(/^\uFEFF/, ''))
   if (project.workspaces || existsSync('npm-shrinkwrap.json') || existsSync('.npmrc')) {
     throw new Error('Workspaces, shrinkwrap and project .npmrc files are unsupported')
   }
-  const [major, minor] = npm('.', '--version').stdout.trim().split('.').map(Number)
-  if (!(major > 11 || (major === 11 && minor >= 16))) {
-    throw new Error('Use npm 11.16 or newer for dependency source restrictions')
+  const manager = detectManager(cwd, options.manager)
+  const { name, lockName } = manager
+  details.manager = name
+  if (options.prod && name !== 'npm') throw new Error('--save-prod is only supported with npm')
+  const previousLock = readLock(lockName)
+  writeFileSync(join(stage, 'package.json'), original)
+  if (previousLock !== null) writeFileSync(join(stage, lockName), previousLock)
+  const locked = scanning && previousLock !== null
+  if (scanning && !locked && name === 'npm') out.log('No lockfile found. Resolving a temporary dependency tree.')
+  const packages = name === 'npm'
+    ? resolveNpm({stage, project, locked, options})
+    : await resolveManager({stage, cwd, manager, scanning, specs: options.specs, dev: options.dev, exact: options.exact})
+  if (await blocked(stage, packages, options, out, details)) return 1
+
+  if (read('package.json') !== original || readLock(lockName) !== previousLock) {
+    throw new Error('Project files changed during scan')
   }
-  // npm can emit a clean-looking audit report without querying the registry offline.
-  if (npm('.', 'config', 'get', 'offline').stdout.trim() !== 'false') {
-    throw new Error('npm offline mode prevents a complete audit')
+  if (scanning) {
+    out.log('Scan passed. Project files unchanged.')
+    return 0
   }
-}
-
-async function blocked(stage, packages, threshold, cache) {
-  if (report(scanTypos(packages), threshold)) return true
-  const audit = npm(stage, 'audit', '--json', '--audit-level=' + threshold, ...flags)
-  if (report(npmFindings(audit), threshold)) return true
-  if (audit.status !== 0) throw new Error('npm audit failed')
-  // Only disclose identities to OSV after verifying the archives are publicly accessible.
-  const { findings, hits } = await scanArchives(packages, cache)
-  if (report(findings, threshold)) return true
-  console.log(`Checked ${packages.length} package${packages.length === 1 ? '' : 's'}, reused ${hits} archive check${hits === 1 ? '' : 's'}.`)
-  return report(await scanOsv(packages), threshold)
-}
-
-function readLock() {
-  return existsSync(lock) ? readFileSync(lock, 'utf8') : null
-}
-
-function verifyLock(stage, project, tree) {
-  const root = tree.packages['']
-  for (const key of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
-    // npm drops regular declarations shadowed by an optional dependency.
-    const declared = { ...project[key] }
-    if (key === 'dependencies') {
-      for (const name of Object.keys(project.optionalDependencies ?? {})) delete declared[name]
-    }
-    if (!isDeepStrictEqual(declared, root[key] ?? {})) {
-      throw new Error(`Update package-lock.json to match package.json (${key})`)
-    }
-  }
-  npm(stage, 'ci', '--dry-run', '--no-audit', ...flags)
-}
-
-async function run(command, specs, options) {
-  const { severity } = options
-  const scanning = command === 'scan'
-  const requested = specs.map(spec => {
-    const match = /^((?:@[\w.-]+\/)?[a-z0-9][\w.-]*)(?:@[\w.*^~<>=| +\-]+)?$/i.exec(spec)
-    if (!match) throw new Error('Expected registry package names with optional versions or tags')
-    return { name: match[1], direct: true }
+  out.log('Checks passed. Installing the verified lockfile with scripts disabled.')
+  const result = transactionalInstall({
+    cwd, lockName, lock: read(join(stage, lockName)),
+    manifest: options.specs.length ? read(join(stage, 'package.json')) : original,
+    install: () => name === 'npm' ? installNpm(cwd) : installManager({cwd, manager})
   })
-  if (report(scanTypos(requested), severity)) return 1
-  const original = readFileSync(manifest, 'utf8')
-  const project = JSON.parse(original.replace(/^\uFEFF/, ''))
-  validateProject(project)
-  const previousLock = readLock()
+  if (result) out.log(result)
+  return 0
+}
+
+async function run(options, out, details) {
+  const requested = options.specs.map(requestedPackage)
+  if (out.report(scanTypos(requested), options.severity)) return 1
   const stage = mkdtempSync(join(tmpdir(), 'npxs-'))
   try {
-    writeFileSync(join(stage, manifest), original)
-    if (previousLock !== null) writeFileSync(join(stage, lock), previousLock)
-    const locked = scanning && previousLock !== null
-    if (!locked) {
-      if (scanning) console.log('No lockfile found. Resolving a temporary dependency tree.')
-      npm(stage, 'install', '--package-lock-only', '--save', '--no-audit', ...flags, '--', ...specs)
-    }
-    const resolved = readFileSync(join(stage, lock), 'utf8')
-    const tree = JSON.parse(resolved.replace(/^\uFEFF/, ''))
-    const packages = lockedPackages(tree)
-    if (locked) verifyLock(stage, project, tree)
-    const cache = options['no-cache'] ? null : openCache()
-    if (await blocked(stage, packages, severity, cache)) return 1
-
-    if (readFileSync(manifest, 'utf8') !== original || readLock() !== previousLock) {
-      throw new Error('Project files changed during scan')
-    }
-    if (scanning) {
-      console.log('Scan passed. Project files unchanged.')
-      return 0
-    }
-    console.log('Checks passed. Installing the verified lockfile with scripts disabled.')
-    if (specs.length) writeFileSync(manifest, readFileSync(join(stage, manifest)))
-    writeFileSync(lock, resolved)
-    process.stdout.write(npm('.', 'ci', '--no-audit', ...flags).stdout)
-    return 0
+    if (options.command === 'exec') return await execute(stage, requested[0].name, options, out, details)
+    return await projectCommand(stage, options, out, details)
   } finally {
     rmSync(stage, { recursive: true, force: true })
   }
 }
 
+const argv = process.argv.slice(2)
+const details = {}
+let out
 try {
-  const { values, positionals: [command, ...specs] } = parseArgs({
-    allowPositionals: true,
-    options: {
-      severity: { type: 'string', default: 'critical' },
-      'no-cache': { type: 'boolean' },
-      help: { type: 'boolean', short: 'h' }
-    }
-  })
-  const validCommand = command === 'install' || (command === 'scan' && specs.length === 0)
-  if (values.help) console.log(usage)
-  else if (!validCommand || !levels.includes(values.severity)) throw new Error(usage)
-  else process.exitCode = await run(command, specs, values)
+  const options = parseOptions(argv)
+  if (options.help) console.log(usage)
+  else if (options.version) console.log(JSON.parse(read(new URL('./package.json', import.meta.url))).version)
+  else {
+    out = createOutput(options)
+    process.exitCode = await run(options, out, details)
+    out.finish(process.exitCode, details)
+  }
 } catch (error) {
-  console.error('npxs:', error.message)
+  out ??= createOutput({json: argv.includes('--json'), command: argv[0]})
+  out.finish(2, { ...details, error })
   process.exitCode = 2
 }
