@@ -55,6 +55,36 @@ Checks stop at the first blocking stage. An existing dependency can block adding
 4. **[OSV](https://osv.dev/).** Query exact npm package versions in batches and check active advisories. OpenSSF `MAL-` records and aliases block, as do explicit malware titles from npm or OSV. Use the highest applicable severity label, numeric score or CVSS 3.x base score. An unsupported vector alone counts as unscored.
 5. **Completion.** Recheck the project files for concurrent edits. A scan ends here. For an install, write the approved files and run `npm ci --ignore-scripts` in the selected directory. This replaces `node_modules`. Packages that depend on build scripts may need separate review.
 
+## GitHub Actions
+
+Save the following as `.github/workflows/npxs.yml` in a repository with a committed lockfile. The example fails on high or critical advisories. Omit `severity` for the default critical threshold. Set `working-directory` to the project folder relative to the checkout when needed.
+
+```yaml
+name: Check npm dependencies
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: akshaykg42/npxs@1cbd0de938981de566f623b5d978b8c20340420e
+        with:
+          severity: high
+          working-directory: .
+```
+
+The action sets up Node 24 on a Linux runner and installs the scanner's own dependencies in a temporary directory. It runs `scan --no-cache` against the checked-out project and fails the job on either a blocking finding or an incomplete check. It requires no secrets. To enforce the result before merging, make this check required in the repository's branch rules.
+
 ## Boundaries
 
 - Use a trusted project, npm configuration and registry. This tool supports public packages on `registry.npmjs.org`, single-project installs and npm lockfiles v2/v3. Workspace roots, project `.npmrc` files, shrinkwrap, Git or local sources, private packages and extra npm install flags are unsupported.
