@@ -106,3 +106,13 @@ test('respects version-specific scores and severity boundaries', async () => {
     'info', 'low', 'low', 'moderate', 'moderate', 'high', 'high', 'critical', 'critical', 'unknown'
   ])
 })
+
+test('retries a temporary upstream outage and uses the fresh result', async () => {
+  let requests = 0
+  const findings = await scanOsv([pkg], async () => {
+    if (++requests === 1) return new Response('', { status: 503 })
+    return Response.json({ results: [{}] })
+  })
+  assert.deepEqual(findings, [])
+  assert.equal(requests, 2)
+})

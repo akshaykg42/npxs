@@ -1,0 +1,43 @@
+name: npxs dependency scan
+description: Check a public npm dependency tree against npm, OSV and local safety rules
+inputs:
+  severity:
+    description: Minimum advisory severity that blocks the scan
+    default: critical
+  working-directory:
+    description: Project directory relative to the checkout, containing package.json and package-lock.json
+    default: .
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: '24.22.3'
+        package-manager-cache: false
+    - name: Scan locked dependencies
+      shell: bash
+      env:
+        NPXS_SEVERITY: ${{ inputs.severity }}
+        NPXS_PROJECT: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        project=$(realpath -- "$GITHUB_WORKSPACE/$NPXS_PROJECT")
+        case "$project/" in
+          "$GITHUB_WORKSPACE/"*) ;;
+          *) echo 'Project must be inside the checkout' >&2; exit 2 ;;
+        esac
+        for file in package.json package-lock.json; do
+          if [[ ! -f "$project/$file" || -L "$project/$file" ]]; then
+            echo "Expected a regular $file in the project" >&2
+            exit 2
+          fi
+        done
+
+        tool=$(mktemp -d "$RUNNER_TEMP/npxs.XXXXXXXX")
+        trap 'rm -rf -- "$tool"' EXIT
+        cp -R "$GITHUB_ACTION_PATH"/{lib,npxs.mjs,package.json,package-lock.json} "$tool/"
+        cd "$tool"
+        export NPM_CONFIG_CACHE="$tool/npm-cache"
+        npm ci --ignore-scripts --no-audit --no-fund
+        cd "$project"
+        node "$tool/npxs.mjs" scan --no-cache --severity="$NPXS_SEVERITY"

@@ -18,6 +18,7 @@ if (command === '--version') console.log('11.19.1')
 else if (command === 'config') console.log(MODE === 'configured-offline')
 else if (!args.includes('--ignore-scripts')) process.exit(5)
 else if (command === 'install' && args.includes('--package-lock-only')) {
+  if (MODE === 'locked') process.exit(7)
   fs.copyFileSync(FIXTURE + '/proposed', 'package-lock.json')
   fs.writeFileSync('package.json', '{"name":"updated"}')
 } else if (command === 'audit') {
@@ -39,6 +40,8 @@ else if (command === 'install' && args.includes('--package-lock-only')) {
     vulnerabilities.sample = {severity:'low',via:[{title:'Test',severity:'critical'}]}
   }
   console.log(JSON.stringify({auditReportVersion:2, metadata:{vulnerabilities:counts}, vulnerabilities}))
+} else if (command === 'ci' && args.includes('--dry-run')) {
+  if (MODE === 'invalid-tree') process.exit(1)
 } else if (command === 'ci') {
   fs.copyFileSync('package-lock.json','installed')
 } else process.exit(6)
@@ -63,6 +66,50 @@ globalThis.fetch = async (url, init) => {
   return new Response(readFileSync('archive'))
 }
 `
+
+function fixture(t, mode) {
+  const cwd = mkdtempSync(join(tmpdir(), 'npxs-test-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const write = (path, content, options) => writeFileSync(join(cwd, path), content, options)
+  const read = path => readFileSync(join(cwd, path), 'utf8')
+  write('npm', mock, { mode: 0o755 })
+  write('preload.mjs', preload)
+  write('package.json', '{}')
+  write('package-lock.json', '{"lockfileVersion":3,"packages":{"":{}}}')
+  mkdirSync(join(cwd, 'package'))
+  const name = mode === 'typo' ? 'lodahs' : 'sample'
+  const version = '1.0.0'
+  write('package/package.json', JSON.stringify({
+    name, version: mode === 'identity' ? '2.0.0' : version,
+    scripts: mode === 'script' ? {postinstall: 'node setup.js'} : {}
+  }))
+  write('package/setup.js', '/* inert test fixture: eval(atob("")) */')
+  if (mode === 'bundle') {
+    const child = 'package/node_modules/child'
+    mkdirSync(join(cwd, child), { recursive: true })
+    write(child + '/package.json', JSON.stringify({ name: 'child', version, scripts: { preinstall: 'node index.js' } }))
+    write(child + '/index.js', '/* inert fixture: eval(atob("")) */')
+  }
+  const archive = gzipSync(Buffer.concat([...createSync({ cwd }, ['package'])]))
+  write('archive', mode === 'integrity' ? 'changed' : archive)
+  const entry = {
+    version, resolved: 'https://registry.npmjs.org/sample/-/sample-1.0.0.tgz',
+    integrity: 'sha512-' + createHash('sha512').update(archive).digest('base64')
+  }
+  const packages = { '': {}, ['node_modules/' + name]: entry }
+  if (mode === 'bundle') packages['node_modules/sample/node_modules/child'] = { version, inBundle: true }
+  write('proposed', JSON.stringify({lockfileVersion: 3, packages}))
+  const runCli = (args, selected = mode) => {
+    const result = spawnSync(process.execPath, ['--import', './preload.mjs', cli, ...args], {
+      cwd, encoding: 'utf8', env: {
+        ...process.env, MODE: selected, FIXTURE: cwd, PATH: cwd + ':' + process.env.PATH, XDG_CACHE_HOME: join(cwd, 'cache')
+      }
+    })
+    assert.ifError(result.error)
+    return result
+  }
+  return { runCli, read, write, cwd }
+}
 
 for (const [mode, status, message, ...args] of [
   ['direct', 1, /\(direct\) critical/],
@@ -91,42 +138,9 @@ for (const [mode, status, message, ...args] of [
   ['clean', 0, /^$/]
 ]) {
   test([mode, ...args].join(' '), t => {
-    const cwd = mkdtempSync(join(tmpdir(), 'npxs-test-'))
-    t.after(() => rmSync(cwd, { recursive: true, force: true }))
-    const write = (path, content, options) => writeFileSync(join(cwd, path), content, options)
-    const read = path => readFileSync(join(cwd, path), 'utf8')
-    write('npm', mock, { mode: 0o755 })
-    write('preload.mjs', preload)
-    write('package.json', '{}')
-    write('package-lock.json', '{"lockfileVersion":3,"packages":{"":{}}}')
+    const {runCli, read, cwd} = fixture(t, mode)
     const originalLock = read('package-lock.json')
-    mkdirSync(join(cwd, 'package'))
-    const name = mode === 'typo' ? 'lodahs' : 'sample'
-    const version = '1.0.0'
-    write('package/package.json', JSON.stringify({
-      name, version: mode === 'identity' ? '2.0.0' : version,
-      scripts: mode === 'script' ? {postinstall: 'node setup.js'} : {}
-    }))
-    write('package/setup.js', '/* inert test fixture: eval(atob("")) */')
-    if (mode === 'bundle') {
-      const child = 'package/node_modules/child'
-      mkdirSync(join(cwd, child), { recursive: true })
-      write(child + '/package.json', JSON.stringify({ name: 'child', version, scripts: { preinstall: 'node index.js' } }))
-      write(child + '/index.js', '/* inert fixture: eval(atob("")) */')
-    }
-    const archive = gzipSync(Buffer.concat([...createSync({ cwd }, ['package'])]))
-    write('archive', mode === 'integrity' ? 'changed' : archive)
-    const entry = {
-      version, resolved: 'https://registry.npmjs.org/sample/-/sample-1.0.0.tgz',
-      integrity: 'sha512-' + createHash('sha512').update(archive).digest('base64')
-    }
-    const packages = { '': {}, ['node_modules/' + name]: entry }
-    if (mode === 'bundle') packages['node_modules/sample/node_modules/child'] = { version, inBundle: true }
-    write('proposed', JSON.stringify({lockfileVersion: 3, packages}))
-    const run = spawnSync(process.execPath, ['--import', './preload.mjs', cli, 'install', 'sample', ...args], {
-      cwd, encoding: 'utf8', env: { ...process.env, MODE: mode, FIXTURE: cwd, PATH: cwd + ':' + process.env.PATH }
-    })
-    assert.ifError(run.error)
+    const run = runCli(['install', 'sample', ...args])
     assert.equal(run.status, status, run.stderr)
     assert.match(run.stderr, message)
     assert.equal(existsSync(join(cwd, 'installed')), status === 0)
@@ -136,3 +150,92 @@ for (const [mode, status, message, ...args] of [
     if (!status) assert.equal(read('installed'), read('proposed'))
   })
 }
+
+for (const [mode, status, output] of [
+  ['locked', 0, /Scan passed/],
+  ['malware', 1, /malware/],
+  ['script', 1, /postinstall/],
+  ['direct', 1, /critical/],
+  ['outage', 2, /OSV.*503/],
+  ['invalid-tree', 2, /ci failed/]
+]) {
+  test('read-only scan of locked tree ' + mode, t => {
+    const { runCli, read, write, cwd } = fixture(t, mode)
+    const lock = read('proposed')
+    write('package-lock.json', lock)
+    mkdirSync(join(cwd, 'node_modules'))
+    write('node_modules/existing', 'untouched')
+    const run = runCli(['scan'])
+    assert.equal(run.status, status, run.stderr)
+    assert.match(run.stderr + run.stdout, output)
+    assert.equal(read('package-lock.json'), lock)
+    assert.equal(read('package.json'), '{}')
+    assert.equal(read('node_modules/existing'), 'untouched')
+    assert.equal(existsSync(join(cwd, 'installed')), false)
+  })
+}
+
+test('scan without a lockfile uses a temporary tree and never writes it back', t => {
+  const { runCli, cwd, read } = fixture(t, 'clean')
+  rmSync(join(cwd, 'package-lock.json'))
+  const run = runCli(['scan'])
+  assert.equal(run.status, 0, run.stderr)
+  assert.match(run.stdout, /temporary dependency tree/)
+  assert.match(run.stdout, /Checked 1/)
+  assert.equal(read('package.json'), '{}')
+  for (const name of ['installed', 'node_modules', 'package-lock.json']) {
+    assert.equal(existsSync(join(cwd, name)), false)
+  }
+})
+
+test('scan rejects mismatched declarations and extra arguments', t => {
+  const { runCli, write } = fixture(t, 'clean')
+  write('package.json', '{"dependencies":{"sample":"2.0.0"}}')
+  const run = runCli(['scan'])
+  assert.equal(run.status, 2)
+  assert.match(run.stderr, /Update package-lock/)
+  assert.equal(runCli(['scan', 'sample']).status, 2)
+})
+
+test('cache skips a verified download but rechecks npm, OSV and the current policy', t => {
+  const { runCli, read, write, cwd } = fixture(t, 'locked')
+  write('package-lock.json', read('proposed'))
+  const first = runCli(['scan'])
+  assert.equal(first.status, 0, first.stderr)
+  assert.match(first.stdout, /reused 0/)
+  rmSync(join(cwd, 'archive'))
+  const next = runCli(['scan'])
+  assert.equal(next.status, 0, next.stderr)
+  assert.match(next.stdout, /reused 1/)
+  assert.equal(runCli(['scan', '--severity=high'], 'high').status, 1)
+  assert.equal(runCli(['scan'], 'malware').status, 1)
+  assert.equal(runCli(['scan'], 'outage').status, 2)
+  assert.equal(runCli(['scan', '--no-cache']).status, 2)
+  assert.equal(runCli(['install'], 'clean').status, 0)
+})
+
+test('a changed digest or corrupted cache forces a new download', t => {
+  const { runCli, read, write } = fixture(t, 'locked')
+  const original = read('proposed')
+  write('package-lock.json', original)
+  assert.equal(runCli(['scan']).status, 0)
+  const changed = JSON.parse(original)
+  changed.packages['node_modules/sample'].integrity = 'sha512-AA=='
+  write('package-lock.json', JSON.stringify(changed))
+  assert.match(runCli(['scan']).stderr, /integrity mismatch/)
+  write('package-lock.json', original)
+  write('cache/npxs/archives-v1.json', 'incomplete')
+  assert.match(runCli(['scan']).stdout, /reused 0/)
+})
+
+test('a UTF-8 BOM survives a read-only scan', t => {
+  const { runCli, read, write } = fixture(t, 'locked')
+  const manifest = '\uFEFF{}'
+  const lock = '\uFEFF' + read('proposed')
+  write('package.json', manifest)
+  write('package-lock.json', lock)
+  const run = runCli(['scan', '--no-cache'])
+  assert.equal(run.status, 0, run.stderr)
+  assert.equal(read('package.json'), manifest)
+  assert.equal(read('package-lock.json'), lock)
+})

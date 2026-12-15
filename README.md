@@ -14,6 +14,9 @@ npm link --ignore-scripts
 In a project containing `package.json`, choose a command.
 
 ```sh
+npxs scan                              # check the project without installing
+npxs scan --severity high              # fail on high or critical advisories
+npxs scan --no-cache                   # download and inspect every archive again
 npxs install                           # check and install the project
 npxs install express                   # add a package
 npxs install --severity high express   # block high and critical advisories
@@ -22,13 +25,23 @@ npxs install lodahs                    # stop and suggest checking the spelling 
 
 You can also run `node /path/to/npxs/npxs.mjs install` without linking. Only commands run through `npxs` get these checks.
 
+## Read-only scans
+
+Run `npxs scan` in a project with `package.json`. With an existing lockfile, the scanner compares dependency declarations and runs `npm ci --dry-run` on a temporary copy. It checks the exact locked versions. A stale lockfile stops the scan with exit code 2. Without a lockfile, it resolves a temporary tree, which can change on a later run. Neither path installs dependencies or edits the project's files. The scanner checks registry packages, so local edits inside `node_modules` are outside its scope.
+
+## Scan cache
+
+Both commands can reuse successful archive inspections for up to seven days. The key covers the package identities, registry URLs, integrity hashes, bundled paths, inspection rules and scanner package metadata. A new lockfile version of a dependency or a change to the inspection rules forces another check. npm audit, OSV and name checks stay live on every run that reaches them.
+
+The cache stores up to 10,000 hashed keys and timestamps in `$XDG_CACHE_HOME/npxs/archives-v1.json` or `~/.cache/npxs/archives-v1.json`. Use a trusted, private cache directory. If it is unavailable or unreadable, scanning continues without reuse. Pass `--no-cache` to skip both reads and writes. npm maintains its own separate cache.
+
 ## Policy
 
 `--severity` sets the minimum advisory level for this run. Options from least to most severe are `info`, `low`, `moderate`, `high` and `critical` (default). Lower levels print warnings. Unscored OSV advisories, known malware, suspected typos and suspicious install hooks block at every setting.
 
 | Exit | Meaning | Project impact |
 | --- | --- | --- |
-| 0 | All checks passed and npm finished | Updated lockfile and fresh `node_modules` |
+| 0 | Checks passed | Scan leaves the project unchanged. Install updates the lockfile and replaces `node_modules` |
 | 1 | A security check blocked installation | No project files changed |
 | 2 | Invalid input, incomplete check or installation failure | Check failures leave the project untouched. A failed `npm ci` can leave changes. |
 
@@ -36,11 +49,11 @@ You can also run `node /path/to/npxs/npxs.mjs install` without linking. Only com
 
 Checks stop at the first blocking stage. An existing dependency can block adding an unrelated package.
 
-1. **Names and versions.** Check requested names, then resolve a temporary copy of the project using `npm install --package-lock-only --ignore-scripts`. Check resolved names too, including nested, aliased and bundled packages. A [local list](lib/typos.mjs) of popular names catches nearby spellings, swapped letters and some lookalike characters.
+1. **Names and versions.** Check requested names, then validate the existing lockfile for scans or resolve a temporary copy using `npm install --package-lock-only --ignore-scripts`. Check resolved names too, including nested, aliased and bundled packages. A [local list](lib/typos.mjs) of popular names catches nearby spellings, swapped letters and some lookalike characters.
 2. **npm audit.** Check the proposed tree, including development, peer and optional dependencies. Reject npm offline mode and incomplete or inconsistent reports.
-3. **Install scripts.** Download public package archives, verify their lockfile integrity and confirm the package name and version. Read files in memory without extracting or executing them. Inspect `preinstall`, `install` and `postinstall`, following simple npm script aliases, local files and imports. Flag combinations such as downloading and executing code, decoding and evaluating data, or accessing credentials alongside network activity.
+3. **Install scripts.** For each uncached archive, download the public package, verify its lockfile integrity and confirm the package name and version. Read files in memory without extracting or executing them. Inspect `preinstall`, `install` and `postinstall`, following simple npm script aliases, local files and imports. Flag combinations such as downloading and executing code, decoding and evaluating data, or accessing credentials alongside network activity.
 4. **[OSV](https://osv.dev/).** Query exact npm package versions in batches and check active advisories. OpenSSF `MAL-` records and aliases block, as do explicit malware titles from npm or OSV. Use the highest applicable severity label, numeric score or CVSS 3.x base score. An unsupported vector alone counts as unscored.
-5. **Installation.** Recheck the project files for concurrent edits. Write the approved files and run `npm ci --ignore-scripts` in the selected directory. This replaces `node_modules`. Packages that depend on build scripts may need separate review.
+5. **Completion.** Recheck the project files for concurrent edits. A scan ends here. For an install, write the approved files and run `npm ci --ignore-scripts` in the selected directory. This replaces `node_modules`. Packages that depend on build scripts may need separate review.
 
 ## Boundaries
 
